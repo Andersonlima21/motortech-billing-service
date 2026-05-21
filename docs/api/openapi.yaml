@@ -1,0 +1,428 @@
+openapi: 3.0.3
+info:
+  title: MotorTech Billing Service API
+  description: |
+    Microsserviço de faturamento (Billing) da plataforma MotorTech — Tech Challenge Fase 4.
+
+    Responsável por:
+    - Criar orçamentos a partir dos itens diagnosticados de uma Ordem de Serviço (OS).
+    - Gerar a *preference* de pagamento no Mercado Pago e expor o `init_point`.
+    - Receber webhooks de notificação do Mercado Pago e confirmar/recusar pagamentos.
+
+    ## Contexto da Saga
+    Este serviço participa da **Saga de Ordem de Serviço** orquestrada pelo OS Service.
+    O fluxo normal de criação de orçamento ocorre via mensageria (RabbitMQ): o comando
+    `saga.budget.create` é consumido e dispara o mesmo processo de `POST /api/billing/orcamento`.
+    O endpoint REST de criação existe sobretudo para testes/depuração.
+
+    Persistência: MongoDB (coleção `orcamentos`).
+  version: 1.0.0
+  contact:
+    name: Equipe MotorTech
+    url: https://github.com/Andersonlima21
+
+servers:
+  - url: http://localhost:8081
+    description: Desenvolvimento local (Billing Service)
+
+tags:
+  - name: Health
+    description: Verificação de saúde do serviço
+  - name: Orçamentos
+    description: Criação e consulta de orçamentos
+  - name: Webhooks
+    description: Integração com o Mercado Pago
+
+paths:
+  /api/health:
+    get:
+      tags: [Health]
+      summary: Health check do serviço
+      description: |
+        Retorna o estado das dependências do Billing Service: MongoDB, RabbitMQ
+        e a configuração do Mercado Pago.
+      operationId: billingHealth
+      responses:
+        '200':
+          description: Estado das dependências
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthStatus'
+
+  /api/billing/orcamento:
+    get:
+      tags: [Orçamentos]
+      summary: Listar orçamentos
+      description: |
+        Retorna os 100 orçamentos mais recentes, ordenados por data de criação
+        decrescente. Pode ser filtrado por status.
+      operationId: listOrcamentos
+      parameters:
+        - name: status
+          in: query
+          required: false
+          description: Filtra os orçamentos pelo status informado.
+          schema:
+            type: string
+            enum: [AGUARDANDO_APROVACAO, APROVADO, REPROVADO, PAGO, CANCELADO, FALHA]
+      responses:
+        '200':
+          description: Lista de orçamentos
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                    example: true
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Orcamento'
+    post:
+      tags: [Orçamentos]
+      summary: Criar orçamento (interno / debug)
+      description: |
+        Cria um orçamento e gera a *preference* de pagamento no Mercado Pago.
+
+        Endpoint interno — em produção o fluxo normal é o consumer RabbitMQ que
+        processa o comando `saga.budget.create`. Útil para testes e depuração.
+
+        Após criar, o serviço publica `saga.budget.created` (ou `saga.budget.failed`
+        em caso de erro) na fila da Saga.
+      operationId: criarOrcamento
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OrcamentoInput'
+      responses:
+        '201':
+          description: Orçamento criado
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                    example: true
+                  data:
+                    $ref: '#/components/schemas/Orcamento'
+        '422':
+          description: Erro de validação do payload
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ValidationError'
+
+  /api/billing/orcamento/{id}:
+    get:
+      tags: [Orçamentos]
+      summary: Buscar orçamento por ID
+      description: Retorna um orçamento pelo seu identificador (ObjectId do MongoDB).
+      operationId: showOrcamento
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Identificador do orçamento (ObjectId).
+          schema:
+            type: string
+            example: "665f1a2b3c4d5e6f7a8b9c0d"
+      responses:
+        '200':
+          description: Orçamento encontrado
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                    example: true
+                  data:
+                    $ref: '#/components/schemas/Orcamento'
+        '404':
+          description: Orçamento não encontrado
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/billing/orcamento/os/{osId}:
+    get:
+      tags: [Orçamentos]
+      summary: Buscar orçamento mais recente de uma OS
+      description: |
+        Retorna o orçamento mais recente associado a uma Ordem de Serviço,
+        ordenando por data de criação decrescente.
+      operationId: orcamentoByOs
+      parameters:
+        - name: osId
+          in: path
+          required: true
+          description: Identificador da Ordem de Serviço.
+          schema:
+            type: integer
+            example: 42
+      responses:
+        '200':
+          description: Orçamento encontrado
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                    example: true
+                  data:
+                    $ref: '#/components/schemas/Orcamento'
+        '404':
+          description: Nenhum orçamento encontrado para a OS
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/webhooks/mercadopago:
+    post:
+      tags: [Webhooks]
+      summary: Webhook de notificações do Mercado Pago
+      description: |
+        Endpoint configurado em `mercadopago.notification_url`. O Mercado Pago
+        envia notificações de eventos de pagamento.
+
+        Quando o `type` é `payment`, o serviço consulta o pagamento na API do
+        Mercado Pago, atualiza o orçamento e — se aprovado — publica
+        `saga.payment.confirmed`; se rejeitado, publica `saga.payment.failed`.
+
+        Se o segredo de webhook estiver configurado, a assinatura `x-signature`
+        é validada via HMAC SHA-256. Tipos diferentes de `payment`/`merchant_order`
+        são ignorados.
+      operationId: mercadoPagoWebhook
+      parameters:
+        - name: x-signature
+          in: header
+          required: false
+          description: Assinatura HMAC enviada pelo Mercado Pago (ex.- `ts=...,v1=...`).
+          schema:
+            type: string
+        - name: x-request-id
+          in: header
+          required: false
+          description: Identificador da requisição enviado pelo Mercado Pago.
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MercadoPagoNotification'
+      responses:
+        '200':
+          description: Notificação recebida (processada ou ignorada)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                    example: true
+                  ignored:
+                    type: boolean
+                    description: Presente quando a notificação foi ignorada.
+                    example: true
+        '500':
+          description: Erro ao processar a notificação (assinatura inválida ou falha interna)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                    example: false
+                  error:
+                    type: string
+                    example: "Assinatura Mercado Pago inválida."
+
+components:
+  schemas:
+    HealthStatus:
+      type: object
+      properties:
+        service:
+          type: string
+          example: "billing-service"
+        mongodb:
+          type: string
+          description: Estado da conexão MongoDB (`ok`, `unknown` ou `error: ...`).
+          example: "ok"
+        rabbitmq:
+          type: string
+          example: "configured"
+        mercadopago:
+          type: string
+          description: "`configured` quando o access token está definido, senão `missing`."
+          example: "configured"
+
+    OrcamentoItem:
+      type: object
+      required: [title, quantity, unit_price]
+      properties:
+        title:
+          type: string
+          description: Descrição do item (serviço ou peça).
+          example: "Troca de óleo"
+        quantity:
+          type: integer
+          minimum: 1
+          example: 1
+        unit_price:
+          type: number
+          format: float
+          minimum: 0
+          example: 150.00
+
+    OrcamentoInput:
+      type: object
+      required: [os_id, saga_id, cliente_id, itens]
+      properties:
+        os_id:
+          type: integer
+          description: Identificador da Ordem de Serviço.
+          example: 42
+        saga_id:
+          type: string
+          description: Identificador (UUID) da Saga de correlação.
+          example: "9b2f7c1e-1d3a-4f2b-8c5e-2a1b0c9d8e7f"
+        cliente_id:
+          type: integer
+          example: 1
+        cliente_email:
+          type: string
+          format: email
+          description: Email do pagador (opcional) usado na preference do Mercado Pago.
+          example: "joao@email.com"
+        itens:
+          type: array
+          minItems: 1
+          items:
+            $ref: '#/components/schemas/OrcamentoItem'
+
+    Orcamento:
+      type: object
+      properties:
+        _id:
+          type: string
+          description: ObjectId do MongoDB.
+          example: "665f1a2b3c4d5e6f7a8b9c0d"
+        os_id:
+          type: integer
+          example: 42
+        saga_id:
+          type: string
+          example: "9b2f7c1e-1d3a-4f2b-8c5e-2a1b0c9d8e7f"
+        cliente_id:
+          type: integer
+          example: 1
+        itens:
+          type: array
+          items:
+            $ref: '#/components/schemas/OrcamentoItem'
+        valor_total:
+          type: number
+          format: float
+          example: 150.00
+        status:
+          type: string
+          enum: [AGUARDANDO_APROVACAO, APROVADO, REPROVADO, PAGO, CANCELADO, FALHA]
+          example: "AGUARDANDO_APROVACAO"
+        mp_preference_id:
+          type: string
+          nullable: true
+          description: Identificador da preference no Mercado Pago.
+          example: "1234567890-abc"
+        mp_init_point:
+          type: string
+          nullable: true
+          description: URL de checkout do Mercado Pago.
+          example: "https://www.mercadopago.com.br/checkout/v1/redirect?pref_id=..."
+        mp_payment_id:
+          type: string
+          nullable: true
+          description: Identificador do pagamento confirmado no Mercado Pago.
+          example: "111122223333"
+        data_envio:
+          type: string
+          format: date-time
+          nullable: true
+        data_aprovacao:
+          type: string
+          format: date-time
+          nullable: true
+        data_pagamento:
+          type: string
+          format: date-time
+          nullable: true
+        metadata:
+          type: object
+          nullable: true
+          additionalProperties: true
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    MercadoPagoNotification:
+      type: object
+      description: Payload de notificação enviado pelo Mercado Pago.
+      properties:
+        action:
+          type: string
+          example: "payment.updated"
+        type:
+          type: string
+          enum: [payment, merchant_order]
+          example: "payment"
+        data:
+          type: object
+          properties:
+            id:
+              type: string
+              description: Identificador do recurso (ex.- payment id).
+              example: "111122223333"
+
+    Error:
+      type: object
+      properties:
+        success:
+          type: boolean
+          example: false
+        message:
+          type: string
+          example: "Orcamento nao encontrado"
+
+    ValidationError:
+      type: object
+      properties:
+        message:
+          type: string
+          example: "The given data was invalid."
+        errors:
+          type: object
+          additionalProperties:
+            type: array
+            items:
+              type: string
+          example:
+            os_id: ["The os id field is required."]

@@ -1,0 +1,93 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: billing-app
+  namespace: motortech-billing
+  labels:
+    app: billing-app
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: billing-app
+  template:
+    metadata:
+      labels:
+        app: billing-app
+    spec:
+      containers:
+        - name: php-fpm
+          image: REPLACE_BY_CI/motortech-billing:REPLACE_BY_CI
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 9000
+          envFrom:
+            - configMapRef:
+                name: billing-config
+            - secretRef:
+                name: billing-secret
+          resources:
+            requests: { cpu: "100m", memory: "256Mi" }
+            limits: { cpu: "500m", memory: "512Mi" }
+          readinessProbe:
+            tcpSocket: { port: 9000 }
+            initialDelaySeconds: 10
+            periodSeconds: 10
+        - name: nginx
+          image: nginx:1.27-alpine
+          ports:
+            - containerPort: 80
+          volumeMounts:
+            - name: nginx-config
+              mountPath: /etc/nginx/conf.d/
+          readinessProbe:
+            httpGet: { path: /api/health, port: 80 }
+            initialDelaySeconds: 5
+            periodSeconds: 10
+      volumes:
+        - name: nginx-config
+          configMap:
+            name: billing-nginx-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: billing-app
+  namespace: motortech-billing
+spec:
+  selector:
+    app: billing-app
+  ports:
+    - port: 80
+      targetPort: 80
+      name: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: billing-consumer
+  namespace: motortech-billing
+  labels:
+    app: billing-consumer
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: billing-consumer
+  template:
+    metadata:
+      labels:
+        app: billing-consumer
+    spec:
+      containers:
+        - name: consumer
+          image: REPLACE_BY_CI/motortech-billing:REPLACE_BY_CI
+          command: ["php", "artisan", "rabbitmq:consume"]
+          envFrom:
+            - configMapRef:
+                name: billing-config
+            - secretRef:
+                name: billing-secret
+          resources:
+            requests: { cpu: "50m", memory: "128Mi" }
+            limits: { cpu: "300m", memory: "256Mi" }

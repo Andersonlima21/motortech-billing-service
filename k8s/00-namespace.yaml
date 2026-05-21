@@ -1,0 +1,7 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: motortech-billing
+  labels:
+    name: motortech-billing
+    service: billing
